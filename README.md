@@ -12,3 +12,11 @@ pytube
 ytmusicapi
 spotipy
 requests
+
+## Python 依存ライブラリ
+`requirements.txt` にまとめています。
+
+### インストールコマンド
+```bash
+pip install -r requirements.txt
+```

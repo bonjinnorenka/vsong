@@ -1,0 +1,14 @@
+cx_Oracle
+jaconv
+isodate
+librosa
+mysqlclient
+numpy
+pykakasi
+pytube
+regex
+requests
+resampy
+ruptures
+xmljson
+ytmusicapi

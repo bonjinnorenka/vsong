@@ -139,3 +139,9 @@ youtube_chorus_detection.onefile-build/
 pretrained_models/
 tmp/
 mysql_test.cpp
+
+# deployment-specific / artifacts
+sync.env
+*.bak-*
+logs/
+get_youtube_playlist.bin
