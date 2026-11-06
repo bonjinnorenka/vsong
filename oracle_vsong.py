@@ -1,4 +1,4 @@
-import math,os,cx_Oracle,requests,datetime,collections,urllib.parse,json,random,jaconv,shutil,itertools,MySQLdb,sys,copy,webbrowser,pytube,xmljson,regex,re
+import math,os,cx_Oracle,requests,datetime,collections,urllib.parse,json,random,jaconv,shutil,itertools,MySQLdb,sys,copy,webbrowser,pytube,xmljson,regex,re,platform
 import subprocess
 from pykakasi import kakasi
 import get_youtube_data as gy
@@ -6,6 +6,9 @@ import music_data as md
 import ev
 import xml.etree.ElementTree as ET
 import pytube_search_channel as psc
+
+con_ms = None
+cur_ms = None
 
 try:
     con_ms = MySQLdb.connect(host=ev.mysql_host,user=ev.mysql_user,passwd=ev.mysql_ps,db="vsong")
@@ -18,12 +21,28 @@ try:#引数にあれば登録
 except:
     now_origin = "anynomous"
 
+ORACLE_CLIENT_CANDIDATES = (
+    os.environ.get("ORACLE_CLIENT_DIR"),
+    "/opt/oracle/instantclient_21_9",
+    "/home/ubuntu/oracle/instantclient_21_9",
+    "/home/ubuntu/oracle/instantclient_23_26",
+)
+
+DEFAULT_WALLET_DIRNAME = "Wallet_DB202202232053"
+python_call = getattr(ev, "python_call", sys.executable)
+if python_call in ("python", "python3", ""):
+    python_call = sys.executable
+
 def oracle_time(datetime_obj):
     return str(datetime_obj.year) + "-" + str(datetime_obj.month) + "-" + str(datetime_obj.day) + " " + str(datetime_obj.hour) + ":" + str(datetime_obj.minute) + ":" + str(datetime_obj.second)
 
 def sql_escape(nowst):
     nowst = str(nowst)
     return nowst.replace("'","''").replace('"','""')
+
+def trunc_utf8(s, max_bytes):
+    s = str(s)
+    return s.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
 
 def pro_log(lebel,fn_name,argv_data,erdesc,ermessage=""):
     if len(ermessage) > 2800:
@@ -40,15 +59,134 @@ def pro_log(lebel,fn_name,argv_data,erdesc,ermessage=""):
     if lebel=="error":
         print(f"{fn_name} エラー発生　{argv_data} 時 エラー状態 {erdesc}")
 
+def resolve_oracle_client_dir():
+    fallback_client_dir = None
+    for candidate in ORACLE_CLIENT_CANDIDATES:
+        if not candidate:
+            continue
+        libclntsh_path = os.path.join(candidate, "libclntsh.so")
+        if not os.path.exists(libclntsh_path):
+            continue
+
+        if fallback_client_dir is None:
+            fallback_client_dir = candidate
+
+        try:
+            file_result = subprocess.run(
+                ["file", "-L", libclntsh_path],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            file_desc = file_result.stdout.strip()
+            if platform.machine() == "aarch64" and "ARM aarch64" in file_desc:
+                return candidate
+            if platform.machine() == "x86_64" and "x86-64" in file_desc:
+                return candidate
+        except Exception:
+            return candidate
+    return fallback_client_dir
+
+def resolve_tns_admin(client_dir):
+    tns_admin = os.environ.get("TNS_ADMIN")
+    if tns_admin and os.path.exists(tns_admin):
+        return tns_admin
+
+    if not client_dir:
+        return None
+
+    admin_dir = os.path.join(client_dir, "network", "admin")
+    if not os.path.isdir(admin_dir):
+        return None
+
+    candidate_dirs = [os.path.join(admin_dir, DEFAULT_WALLET_DIRNAME)]
+    wallet_dirs = [
+        os.path.join(admin_dir, name)
+        for name in sorted(os.listdir(admin_dir))
+        if name.startswith("Wallet_") and os.path.isdir(os.path.join(admin_dir, name))
+    ]
+    candidate_dirs.extend(wallet_dirs)
+    candidate_dirs.append(admin_dir)
+
+    for candidate in candidate_dirs:
+        if os.path.exists(os.path.join(candidate, "tnsnames.ora")):
+            return candidate
+    return None
+
+def describe_oracle_runtime(client_dir, tns_admin):
+    details = [f"host_arch={platform.machine()}"]
+
+    if client_dir:
+        details.append(f"client_dir={client_dir}")
+        libclntsh_path = os.path.join(client_dir, "libclntsh.so")
+        details.append(f"libclntsh_exists={os.path.exists(libclntsh_path)}")
+        if os.path.exists(libclntsh_path):
+            try:
+                file_result = subprocess.run(
+                    ["file", "-L", libclntsh_path],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                file_desc = file_result.stdout.strip()
+                if file_desc:
+                    details.append(file_desc)
+                    if platform.machine() == "aarch64" and "x86-64" in file_desc:
+                        details.append("arch_mismatch=aarch64 host with x86-64 oracle client")
+            except Exception:
+                pass
+    else:
+        details.append("client_dir=<not found>")
+
+    if tns_admin:
+        details.append(f"TNS_ADMIN={tns_admin}")
+        for wallet_file in ("tnsnames.ora", "sqlnet.ora", "ewallet.p12", "cwallet.sso"):
+            details.append(
+                f"{wallet_file}={'yes' if os.path.exists(os.path.join(tns_admin, wallet_file)) else 'no'}"
+            )
+    else:
+        details.append("TNS_ADMIN=<not found>")
+
+    return "; ".join(details)
+
+def init_oracle_client():
+    client_dir = resolve_oracle_client_dir()
+    tns_admin = resolve_tns_admin(client_dir)
+
+    if client_dir:
+        os.environ["ORACLE_CLIENT_DIR"] = client_dir
+        ld_library_path = os.environ.get("LD_LIBRARY_PATH", "")
+        ld_entries = [entry for entry in ld_library_path.split(":") if entry]
+        if client_dir not in ld_entries:
+            os.environ["LD_LIBRARY_PATH"] = ":".join([client_dir] + ld_entries)
+
+    if tns_admin:
+        os.environ["TNS_ADMIN"] = tns_admin
+
+    init_kwargs = {}
+    if client_dir:
+        init_kwargs["lib_dir"] = client_dir
+    if tns_admin:
+        init_kwargs["config_dir"] = tns_admin
+    if init_kwargs:
+        cx_Oracle.init_oracle_client(**init_kwargs)
+
+    return client_dir, tns_admin
+
 pro_log("log","mysql-login","","login success")
 
 try:
+    oracle_client_dir, oracle_tns_admin = init_oracle_client()
     con = cx_Oracle.connect(ev.oracle_user, ev.oracle_ps, ev.oracle_connect_string)
     print("Database version:", con.version + "\tデータベースに正常に接続できました。")
     cur = con.cursor()
     cur.execute("alter session set nls_date_format='YYYY-MM-DD HH24:MI:SS'")
-except:
-    pro_log("error","oracle-login","","failed oracle login->stop program")
+except Exception as exc:
+    oracle_client_dir = locals().get("oracle_client_dir")
+    oracle_tns_admin = locals().get("oracle_tns_admin")
+    oracle_error_detail = f"{type(exc).__name__}: {exc}; {describe_oracle_runtime(oracle_client_dir, oracle_tns_admin)}"
+    pro_log("error","oracle-login","","failed oracle login->stop program", oracle_error_detail)
+    print(oracle_error_detail)
     sys.exit("failed oracle login")
 
 #webサイト用変数設定
@@ -103,8 +241,10 @@ def ps_htm():#本番環境からbasic_pageに配置
 def conect_close():#接続切るよう
     cur.close()
     con.close()
-    cur_ms.close()
-    con_ms.close()
+    if cur_ms is not None:
+        cur_ms.close()
+    if con_ms is not None:
+        con_ms.close()
     print("接続を切りました")
 
 def flatten(l):
@@ -260,7 +400,10 @@ def correct_video_list(fetchall=False):
                         ig = 3
                     else:
                         ig = 2
-                    cur.execute("INSERT INTO VIDEO_ID (VIDEO_ID,CHANNEL_ID,UPLOAD_TIME,VIDEO_NAME,MOVIE_TIME,IG,MUSIC_NAME) VALUES(:vid,:chid,:ut,:vname,:mt,:ign,:mn)",vid=v_data[x][0],chid=v_data[x][1],ut=str(v_data[x][2])[:-1].replace('T',' '),vname=v_data[x][3],mt=v_data[x][5],ign=ig,mn=nowmusicpredict)
+                    try:
+                        cur.execute("INSERT INTO VIDEO_ID (VIDEO_ID,CHANNEL_ID,UPLOAD_TIME,VIDEO_NAME,MOVIE_TIME,IG,MUSIC_NAME) VALUES(:vid,:chid,:ut,:vname,:mt,:ign,:mn)",vid=v_data[x][0],chid=v_data[x][1],ut=str(v_data[x][2])[:-1].replace('T',' '),vname=trunc_utf8(v_data[x][3],990),mt=v_data[x][5],ign=ig,mn=trunc_utf8(nowmusicpredict,490))
+                    except Exception as ex:
+                        pro_log("error","correct_video_list",str(v_data[x][0]),"insert skip",str(ex))
             con.commit()
         print(str(kvar) + "個のデータを追加しています")
 
@@ -316,10 +459,16 @@ def add_music_data():
         return
     for x in range(len(k_rec_mlist)):
         nx = str(k_rec_mlist[x])[2:-3]
+        if len(nx.encode("utf-8")) > 100:
+            pro_log("error","add_music_data",nx,"KEY_MUSIC_NAME over 100bytes->skip")
+            continue
         cur.execute("select 1 from MUSIC_SONG_DB where KEY_MUSIC_NAME = :nmn",nmn=nx)
         if cur.fetchone()==None:
             n_music_reslist = md.search_music(nx)#検索
-            cur.execute("INSERT INTO MUSIC_SONG_DB (KEY_MUSIC_NAME,MUSIC_NAME_SP,MUSIC_NAME_YT,ARTIST_NAME,SP_ID,YT_ID) VALUES(:nkmn,:spmn,:ytmn,:artname,:spid,:ytid)",nkmn=nx,spmn=n_music_reslist[0],ytmn=n_music_reslist[1],artname=n_music_reslist[2],spid=n_music_reslist[3],ytid=n_music_reslist[4])
+            try:
+                cur.execute("INSERT INTO MUSIC_SONG_DB (KEY_MUSIC_NAME,MUSIC_NAME_SP,MUSIC_NAME_YT,ARTIST_NAME,SP_ID,YT_ID) VALUES(:nkmn,:spmn,:ytmn,:artname,:spid,:ytid)",nkmn=nx,spmn=n_music_reslist[0],ytmn=n_music_reslist[1],artname=n_music_reslist[2],spid=n_music_reslist[3],ytid=n_music_reslist[4])
+            except Exception as e:
+                pro_log("error","add_music_data",nx,"insert failed->continue",str(e))
     con.commit()
 
 def true_check():
@@ -1061,7 +1210,7 @@ def get_song_title(raw_title):
         title = title[1:]
 
     # ()（）[]【】を除外する。左が半角で右が全角だったりすることもある
-    title = re.sub("[<【（《\(\[].+?[】）》〉\)\]>]"," ",title)
+    title = re.sub(r"[<【（《\(\[].+?[】）》〉\)\]>]", " ", title)
 
     # 「作品名」主題歌 などのパターンの場合は、その部分を消す
     for keyword in ["主題歌", "OP", "CMソング","オリジナル曲"]:
@@ -1206,31 +1355,6 @@ def open_not_entered_ch(mode=0):
     if ret == "y":
         for x in chidlist:
             webbrowser.open_new_tab("https://www.youtube.com/channel/" + x + "/about")
-
-def beta_spotify_reload():
-    cur.execute("select KEY_MUSIC_NAME from MUSIC_SONG_DB where SP_ID = 'faul' and CONTENT_COUNT > 0")
-    fetchcache = cur.fetchall()
-    for r in fetchcache:
-        rn = r[0]
-        res = md.search_music(rn)
-        cur.execute("update MUSIC_SONG_DB set MUSIC_NAME_SP = :mnsp,SP_ID = :spid,ARTIST_NAME = :nan where KEY_MUSIC_NAME = :nkmn",nkmn=rn,mnsp=res[0],spid=res[3],nan=res[2])
-        con.commit()
-
-def music_analyze():
-    cur.execute("SELECT SP_ID FROM MUSIC_SONG_DB msd WHERE SP_ID != 'faul' AND CONTENT_COUNT > 0 AND NOT EXISTS(SELECT 1 FROM MUSICINFO sd WHERE sd.SP_ID = msd.SP_ID)")
-    spid_list = [x[0] for x in cur.fetchall()]
-    if len(spid_list)>0:
-        nowres = md.spotyfy_analyze(spid_list)
-        for x in nowres:
-            cur.execute("INSERT INTO MUSICINFO (SP_ID,ACOUSTICNESS,DANCEABILITY,ENERGY,PITCH_CLASS,MNMJ,TEMPO,TIME_SIGNATURE,VALENCE) VALUES (:spid,:ac,:dance,:enerrgy,:pitch,:mnmj,:tempo,:tisi,:valence)",spid=x["id"],ac=x["acousticness"],dance=x["danceability"],enerrgy=x["energy"],pitch=x["key"],mnmj=x["mode"],tempo=x["tempo"],tisi=x["time_signature"],valence=x["valence"])
-        con.commit()
-        nowres = md.spotify_trackdata(spid_list)
-        cur.execute("SELECT SP_ID FROM MUSICINFO")
-        nidlis = [r[0] for r in cur.fetchall()]
-        for x in nowres:
-            if x["id"] in nidlis:
-                cur.execute("UPDATE MUSICINFO SET POPULARITY = :np,ARTIST_ID = :nai WHERE SP_ID = :nspid",np=x["popularity"],nai=x["artist_id"],nspid=x["id"])
-                con.commit()
 
 def ownerplaylist_recommend():
     nowpl = pytube.Playlist("https://www.youtube.com/playlist?list=" + ev.owplid)
@@ -1933,7 +2057,7 @@ def youtube_music_analyze():
         with open(ev.tmp_folder + "/vid_0.json","w") as f:
             json.dump({"videoid":need_vidlist},f)
         filelist.append(ev.tmp_folder + "/vid_0_return.json")
-        subprocess.run([ev.python_call,os.path.dirname(os.path.abspath(__file__)) + '/youtube_music_analyze.py',"file",ev.tmp_folder + "/vid_0.json"], stdout=subprocess.DEVNULL)
+        subprocess.run([python_call,os.path.dirname(os.path.abspath(__file__)) + '/youtube_music_analyze.py',"file",ev.tmp_folder + "/vid_0.json"], stdout=subprocess.DEVNULL)
     else:
         #ファイル生成
         content_length = math.ceil(len(need_vidlist)/ev.multi_max)
@@ -1945,7 +2069,7 @@ def youtube_music_analyze():
                 json.dump(vlistjson,f)
             filelist.append(ev.tmp_folder + f"/vid_{n+1}_return.json")
         for n in range(ev.multi_max):
-            proc = subprocess.Popen([ev.python_call,os.path.dirname(os.path.abspath(__file__)) + '/youtube_music_analyze.py',"file",ev.tmp_folder + f"/vid_{n+1}.json"], stdout=subprocess.DEVNULL)
+            proc = subprocess.Popen([python_call,os.path.dirname(os.path.abspath(__file__)) + '/youtube_music_analyze.py',"file",ev.tmp_folder + f"/vid_{n+1}.json"], stdout=subprocess.DEVNULL)
             proc_list.append(proc)
         for subproc in proc_list:
             subproc.wait()
