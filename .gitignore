@@ -145,3 +145,9 @@ sync.env
 *.bak-*
 logs/
 get_youtube_playlist.bin
+
+# B2 sync credentials
+b2-sync.env
+
+# worker build artifacts
+worker/.wrangler/
