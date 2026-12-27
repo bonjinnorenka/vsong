@@ -1,0 +1,12 @@
+{
+  "name": "old-vsing-search",
+  "main": "src/index.js",
+  "compatibility_date": "2025-12-26",
+  "workers_dev": true,
+  "vars": {
+    // B2公開バケット上のsearch_index_a.rcsvのURL(fXXXX部分はバケット作成後に確定)
+    "INDEX_URL": "https://f000.backblazeb2.com/file/old-vsing-info/cgi-bin/search_index_a.rcsv",
+    // isolate内キャッシュの有効秒数(日次更新なので1時間で十分)
+    "INDEX_CACHE_SECONDS": "3600"
+  }
+}
