@@ -28,6 +28,10 @@ while True:
         ov.makesitemap()
     elif nowcommand=="re_pic":
         ov.reloadpeople_picture()
+    elif nowcommand=="repair_norm":
+        ov.repair_music_name_normalization(apply=False)
+    elif nowcommand=="repair_norm_apply":
+        ov.repair_music_name_normalization(apply=True)
     elif nowcommand=="se_index":
         ov.make_search_index()
     elif nowcommand=="random_gen":

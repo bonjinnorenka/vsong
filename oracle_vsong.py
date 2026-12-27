@@ -1,5 +1,13 @@
 import math,os,cx_Oracle,requests,datetime,collections,urllib.parse,json,random,jaconv,shutil,itertools,MySQLdb,sys,copy,webbrowser,pytube,xmljson,regex,re,platform
 import subprocess
+import unicodedata
+
+def nfc_normalize(s):
+    # 曲名キーの表記揺れ(NFC/NFD)による同一曲の分裂を防ぐための正規化。
+    # NFKCではなくNFC: 半角/全角や①/1等の正当な別表記まで畳まないようにする。
+    if s is None:
+        return s
+    return unicodedata.normalize("NFC", s)
 from pykakasi import kakasi
 import get_youtube_data as gy
 import music_data as md
@@ -357,7 +365,7 @@ def get_song_title(raw_title: str) -> str:
         # 曲名の中央値は8 対してタイトルの中央値は35この文字数でポカする確率は約10/7000で0.14%と非常に低いので一般的に曲名と同じであると考えられる
         title = raw_title
 
-    return title
+    return nfc_normalize(title)
 
 def correct_video_list(fetchall=False):
     #先にプレミア関係をすることで処理量を削減
@@ -382,10 +390,13 @@ def correct_video_list(fetchall=False):
         if len(v_data) > 0:
             cur.execute("SELECT KEY_MUSIC_NAME FROM MUSIC_SONG_DB WHERE LENGTH(KEY_MUSIC_NAME) > 2")#3文字以上の文字だけ
             musiclist = [t[0] for t in cur.fetchall()]
+            musiclist_norm = [(n, nfc_normalize(n)) for n in musiclist]
             for x in range(len(v_data)):
                 musicpt = []
-                for n in musiclist:
-                    if n in v_data[x][3]:
+                title_norm = nfc_normalize(str(v_data[x][3]))
+                # 正規化後に一致すれば既存キーをそのまま使う(既存NFDキーにも割り当てられるようにしつつ、表記揺れで分裂させない)
+                for n, n_norm in musiclist_norm:
+                    if n_norm in title_norm:
                         musicpt.append(n)
                 musicpt.append(get_song_title(v_data[x][3]))
                 musicpt.sort(key=len,reverse=True)#長いのを優先的に充てる
@@ -457,10 +468,22 @@ def add_music_data():
     k_rec_mlist = cur.fetchall()
     if len(k_rec_mlist)==0:
         return
+    # 正規化後に一致する既存キーがある場合は新規登録せず既存キーへ付け替える(表記揺れ分裂の防御)
+    cur.execute("SELECT KEY_MUSIC_NAME FROM MUSIC_SONG_DB WHERE KEY_MUSIC_NAME IS NOT NULL")
+    existing_norm = {}
+    for row in cur.fetchall():
+        existing_norm.setdefault(nfc_normalize(str(row[0])), str(row[0]))
     for x in range(len(k_rec_mlist)):
         nx = str(k_rec_mlist[x])[2:-3]
         if len(nx.encode("utf-8")) > 100:
             pro_log("error","add_music_data",nx,"KEY_MUSIC_NAME over 100bytes->skip")
+            continue
+        nx_norm = nfc_normalize(nx)
+        if nx_norm in existing_norm and existing_norm[nx_norm] != nx:
+            canonical = existing_norm[nx_norm]
+            pro_log("warning","add_music_data",nx,"normalized dup of existing key " + canonical + " -> reassign")
+            cur.execute("UPDATE VIDEO_ID SET MUSIC_NAME = :canon WHERE MUSIC_NAME = :nx",canon=canonical,nx=nx)
+            con.commit()
             continue
         cur.execute("select 1 from MUSIC_SONG_DB where KEY_MUSIC_NAME = :nmn",nmn=nx)
         if cur.fetchone()==None:
@@ -470,6 +493,99 @@ def add_music_data():
             except Exception as e:
                 pro_log("error","add_music_data",nx,"insert failed->continue",str(e))
     con.commit()
+
+def repair_music_name_normalization(apply=False, backup_path=None):
+    # KEY_MUSIC_NAME の NFC/NFD 表記揺れで分裂した曲エントリを統合/改名する。
+    #  - 分裂ペア: NFC形を正規として動画を付け替え、NFD側の行を削除(メタデータは欠損分のみ引き継ぐ)
+    #  - 単独の非NFCキー: NFC形へ改名
+    # dry-run(apply=False)では件数と計画の出力のみ。apply=Trueで実行し、事前にbackup_pathへ対象行を保存する。
+    cur.execute("SELECT KEY_MUSIC_NAME FROM MUSIC_SONG_DB WHERE KEY_MUSIC_NAME IS NOT NULL")
+    keys = [str(r[0]) for r in cur.fetchall()]
+    groups = {}
+    for k in keys:
+        groups.setdefault(nfc_normalize(k), []).append(k)
+
+    # KEY_MUSIC_NAME / MUSIC_NAME 列に対するFK参照の確認(ある場合は中断)
+    cur.execute("SELECT cc.TABLE_NAME, cc.CONSTRAINT_NAME, cc.COLUMN_NAME FROM USER_CONS_COLUMNS cc JOIN USER_CONSTRAINTS c ON cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME WHERE c.CONSTRAINT_TYPE = 'R' AND cc.COLUMN_NAME IN ('KEY_MUSIC_NAME','MUSIC_NAME')")
+    fks = cur.fetchall()
+    if len(fks) > 0:
+        print("MUSIC_NAME系列へのFK参照があります — 手動確認が必要:")
+        for f in fks:
+            print("  ", f)
+        print("中断します")
+        return
+
+    plan = []
+    for canon, variants in sorted(groups.items()):
+        variants_sorted = sorted(variants)
+        if len(variants_sorted) == 1 and variants_sorted[0] == canon:
+            continue  # 正規形そのまま — 対象外
+        if canon in variants_sorted:
+            survivor = canon
+            victims = [v for v in variants_sorted if v != canon]
+            renames = []
+        else:
+            survivor = canon
+            renames = [variants_sorted[0]]
+            victims = variants_sorted[1:]
+        plan.append({"canon": canon, "renames": renames, "victims": victims, "all": variants_sorted})
+
+    print("repair target groups:", len(plan))
+    total_reassign = 0
+    for p in plan:
+        counts = {}
+        for v in p["all"]:
+            cur.execute("SELECT COUNT(1) FROM VIDEO_ID WHERE MUSIC_NAME = :mn", mn=v)
+            counts[v] = cur.fetchone()[0]
+            total_reassign += counts[v] if v != p["canon"] else 0
+        print("  canon:", p["canon"].encode("unicode_escape").decode(), " renames:", len(p["renames"]), " victims:", len(p["victims"]), " videocounts:", {k.encode("unicode_escape").decode()[:40]: c for k, c in counts.items()})
+    print("total videos to reassign:", total_reassign)
+
+    if not apply:
+        print("dry-run のため実行しません。適用は repair_norm_apply コマンドで。")
+        return
+
+    if backup_path is None:
+        backup_path = "repair_norm_backup_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + ".json"
+    backup = []
+    for p in plan:
+        rows = {}
+        for v in p["all"]:
+            cur.execute("SELECT * FROM MUSIC_SONG_DB WHERE KEY_MUSIC_NAME = :mn", mn=v)
+            desc = [d[0] for d in cur.description]
+            for r in cur.fetchall():
+                rows[v] = dict(zip(desc, [str(c) for c in r]))
+        backup.append({"canon": p["canon"], "renames": p["renames"], "victims": p["victims"], "rows": rows})
+    with open(backup_path, "w") as f:
+        json.dump(backup, f, ensure_ascii=False, indent=1)
+    print("backup written:", backup_path)
+
+    for p in plan:
+        canon = p["canon"]
+        # 1. 正規形のキーが存在しない場合は先頭variantを改名して作る
+        for old in p["renames"]:
+            cur.execute("UPDATE MUSIC_SONG_DB SET KEY_MUSIC_NAME = :canon WHERE KEY_MUSIC_NAME = :old", canon=canon, old=old)
+            cur.execute("UPDATE VIDEO_ID SET MUSIC_NAME = :canon WHERE MUSIC_NAME = :old", canon=canon, old=old)
+            print("renamed:", old.encode("unicode_escape").decode(), "->", canon.encode("unicode_escape").decode())
+        # 2. victimの動画を正規へ付け替え、メタデータの欠損分を引き継いで victim行を削除
+        for victim in p["victims"]:
+            cur.execute("UPDATE VIDEO_ID SET MUSIC_NAME = :canon WHERE MUSIC_NAME = :old", canon=canon, old=victim)
+            cur.execute("SELECT MUSIC_NAME_SP,MUSIC_NAME_YT,ARTIST_NAME,SP_ID,YT_ID FROM MUSIC_SONG_DB WHERE KEY_MUSIC_NAME = :mn", mn=victim)
+            vrow = cur.fetchone()
+            if vrow is not None:
+                cur.execute("SELECT MUSIC_NAME_SP,MUSIC_NAME_YT,ARTIST_NAME,SP_ID,YT_ID FROM MUSIC_SONG_DB WHERE KEY_MUSIC_NAME = :mn", mn=canon)
+                crow = cur.fetchone()
+                if crow is not None:
+                    cols = ["MUSIC_NAME_SP", "MUSIC_NAME_YT", "ARTIST_NAME", "SP_ID", "YT_ID"]
+                    for i, col in enumerate(cols):
+                        if (crow[i] is None or str(crow[i]) == "") and vrow[i] is not None and str(vrow[i]) != "":
+                            cur.execute("UPDATE MUSIC_SONG_DB SET " + col + " = :val WHERE KEY_MUSIC_NAME = :canon", val=vrow[i], canon=canon)
+            cur.execute("DELETE FROM MUSIC_SONG_DB WHERE KEY_MUSIC_NAME = :old", old=victim)
+            print("merged+deleted:", victim.encode("unicode_escape").decode(), "->", canon.encode("unicode_escape").decode())
+        con.commit()
+    print("repair done")
+    cur.execute("SELECT COUNT(1) FROM MUSIC_SONG_DB")
+    print("MUSIC_SONG_DB rows:", cur.fetchone()[0])
 
 def true_check():
     try:
@@ -1279,7 +1395,7 @@ def get_song_title(raw_title):
     # 前後の空白を削除
     title = title.strip()
 
-    return title
+    return nfc_normalize(title)
 
 def music_helper():#曲名が長いやつに引っ張られるようになってる　ぽとかだと簡単に引っかかっちゃう
     igch_tig()
