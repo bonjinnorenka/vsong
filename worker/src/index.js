@@ -199,12 +199,15 @@ export default {
     const rawQs = url.search.startsWith("?") ? url.search.slice(1) : url.search;
     const path = url.pathname;
 
-    if (path.endsWith("vdata_query.cgi") || path.endsWith("vdata_query_post.cgi")) {
+    if (path.endsWith("/cgi-bin/vdata_query.cgi") || path.endsWith("/cgi-bin/vdata_query_post.cgi")) {
       return handleVdataQuery(request, env, rawQs);
     }
-    if (path.endsWith("vdata.cgi")) {
+    if (path.endsWith("/cgi-bin/vdata.cgi")) {
       return handleVdata(request, env, rawQs);
     }
-    return handleSearch(env, rawQs);
+    if (path.endsWith("/cgi-bin/search.cgi")) {
+      return handleSearch(env, rawQs);
+    }
+    return new Response("404 Not Found\n", { status: 404 });
   },
 };
