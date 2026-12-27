@@ -71,36 +71,140 @@ function searchIndex(entries, query) {
   return { topHit, subHit };
 }
 
-export default {
-  async fetch(request, env) {
-    const start = Date.now();
-    const url = new URL(request.url);
-    // 生 query string から先頭2文字を除く(CGI の QUERY_STRING 相当)
-    const rawQs = url.search.startsWith("?") ? url.search.slice(1) : url.search;
-    const query = urlDecode(rawQs.slice(2));
+// --- vdata 系 (vdata.cpp / vdata_query.cpp / vdata_query_post.cpp) ---
+// いずれも /api/v4/ 以下の静的JSONを読んで merge するだけの aggregator。
+// CGI は nlohmann::json (std::map) 経由なので出力キーはアルファベット順ソート済み。
+// それに合わせてこちらもキーをソートして出力する。
 
-    let entries;
+function sortedObjectEntries(obj) {
+  const out = {};
+  for (const k of Object.keys(obj).sort()) out[k] = obj[k];
+  return out;
+}
+
+function encodePathSegment(name) {
+  // B2上のオブジェクトキーはUTF-8の生ファイル名。URL上はpercent-encodingが必要。
+  return encodeURIComponent(name);
+}
+
+async function fetchJson(env, path) {
+  const base = (env.DATA_BASE_URL || "https://f004.backblazeb2.com/file/old-vsing-info").replace(/\/$/, "");
+  const res = await fetch(base + path);
+  if (!res.ok) return null;
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchVideoData(env, vid) {
+  const data = await fetchJson(env, "/api/v4/videoid/" + encodePathSegment(vid) + ".json");
+  if (data === null) return "er";
+  if (Array.isArray(data.statisticsdata)) {
+    data.statisticsdata = data.statisticsdata[0] ?? null;
+  }
+  return data;
+}
+
+function jsonResponse(obj) {
+  return new Response(JSON.stringify(obj) + "\n", {
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+async function handleVdata(request, env, rawQs) {
+  // vdata.cgi: 先頭1文字がmode("m"/"c")、2文字目 "="、以降が名前
+  const mode = rawQs.slice(0, 1);
+  const name = urlDecode(rawQs.slice(2));
+
+  if (name.includes(".") || name.includes("/")) {
+    return jsonResponse({ status: "error", erms: "security error" });
+  }
+  let dir;
+  if (mode === "m") dir = "/api/v4/music/";
+  else if (mode === "c") dir = "/api/v4/ch/";
+  else return jsonResponse({ status: "error", erms: "invalid query string" });
+
+  const listJson = await fetchJson(env, dir + encodePathSegment(name + ".json"));
+  if (listJson === null) {
+    return jsonResponse({ status: "error", erms: "file not found", query: name + ".json" });
+  }
+  const videolist = listJson.videolist || [];
+  const res = { plang: "c++" };
+  const datas = await Promise.all(videolist.map((vid) => fetchVideoData(env, vid)));
+  videolist.forEach((vid, i) => {
+    res[vid] = datas[i];
+  });
+  res.status = "success";
+  return jsonResponse(sortedObjectEntries(res));
+}
+
+async function handleVdataQuery(request, env, rawQs) {
+  // vdata_query.cgi / vdata_query_post.cgi 共通の集約処理
+  let vids = [];
+  if (request.method === "POST") {
     try {
-      entries = await loadIndex(env);
+      const body = await request.json();
+      vids = body.videoid || [];
     } catch {
-      return new Response('{status:"error"}\n', {
-        status: 500,
-        headers: { "Content-Type": "application/json" },
-      });
+      vids = [];
     }
+  } else {
+    const st = urlDecode(rawQs.slice(2));
+    vids = st.split("|");
+  }
+  const res = { plang: "c++" };
+  const datas = await Promise.all(vids.map((vid) => fetchVideoData(env, vid)));
+  vids.forEach((vid, i) => {
+    res[vid] = datas[i];
+  });
+  res.status = "success";
+  return jsonResponse(sortedObjectEntries(res));
+}
 
-    const loadtime = Date.now() - start;
-    const { topHit, subHit } = searchIndex(entries, query);
+async function handleSearch(env, rawQs) {
+  const start = Date.now();
+  // 生 query string から先頭2文字を除く(CGI の QUERY_STRING 相当)
+  const query = urlDecode(rawQs.slice(2));
 
-    const body = JSON.stringify({
-      st_time: start,
-      top_hit: topHit,
-      sub_hit: subHit,
-      query: query,
-      jsonloadtime: loadtime,
-    });
-    return new Response(body + "\n", {
+  let entries;
+  try {
+    entries = await loadIndex(env);
+  } catch {
+    return new Response('{status:"error"}\n', {
+      status: 500,
       headers: { "Content-Type": "application/json" },
     });
+  }
+
+  const loadtime = Date.now() - start;
+  const { topHit, subHit } = searchIndex(entries, query);
+
+  const body = JSON.stringify({
+    st_time: start,
+    top_hit: topHit,
+    sub_hit: subHit,
+    query: query,
+    jsonloadtime: loadtime,
+  });
+  return new Response(body + "\n", {
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const rawQs = url.search.startsWith("?") ? url.search.slice(1) : url.search;
+    const path = url.pathname;
+
+    if (path.endsWith("vdata_query.cgi") || path.endsWith("vdata_query_post.cgi")) {
+      return handleVdataQuery(request, env, rawQs);
+    }
+    if (path.endsWith("vdata.cgi")) {
+      return handleVdata(request, env, rawQs);
+    }
+    return handleSearch(env, rawQs);
   },
 };
