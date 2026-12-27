@@ -33,9 +33,14 @@ fi
 # shellcheck disable=SC1091
 . ./b2-sync.env
 
+# systemd 等の最小PATH環境でもユーザー領域のrcloneを見つける
 if ! command -v rclone >/dev/null 2>&1; then
-  echo "rclone がありません。scripts/setup_rclone.sh 等で導入してください" >&2
-  exit 1
+  if [ -x "$HOME/.local/bin/rclone" ]; then
+    PATH="$HOME/.local/bin:$PATH"
+  else
+    echo "rclone がありません。scripts/setup_rclone.sh 等で導入してください" >&2
+    exit 1
+  fi
 fi
 
 SRCBASE=/srv/vsong/wwwroot/vsong.info
